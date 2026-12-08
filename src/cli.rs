@@ -1407,9 +1407,14 @@ fn serve_status_url(base: &str) -> String {
 /// transport error (exit 7) — never a silent fall-through to direct MQTT.
 #[cfg(feature = "server")]
 fn fetch_serve_status(base: &str) -> Result<PrinterStatus, CliError> {
+    fetch_serve_status_within(base, Duration::from_secs(5))
+}
+
+#[cfg(feature = "server")]
+fn fetch_serve_status_within(base: &str, timeout: Duration) -> Result<PrinterStatus, CliError> {
     let url = serve_status_url(base);
     let resp = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
+        .timeout(timeout)
         .build()
         .get(&url)
         .call()
@@ -1857,7 +1862,9 @@ fn watch_to_terminal(
     let mut on_update = |state: &ReportState| -> WatchStep {
         let st = annotated(state);
         emit_watch_change(&st, &mut last, cli, continuous);
-        emit_transitions(&st, &mut tracker, cli, continuous);
+        if state.has_full_snapshot() {
+            emit_transitions(&st, &mut tracker, cli, continuous);
+        }
         // A continuous monitor never stops on its own (runs until timeout / Ctrl-C).
         if continuous {
             return WatchStep::Continue;
@@ -2043,7 +2050,12 @@ fn run_job_watch(
     stall: Option<Duration>,
     interval: Option<Duration>,
 ) -> Result<(), CliError> {
-    let (model, profile_name) = watch_identity(cli)?;
+    if interval.is_some_and(|i| i.is_zero()) {
+        return Err(CliError::new(
+            exit::VALIDATION,
+            "--interval must be at least 1",
+        ));
+    }
     let mut job = JobWatch::new(through_errors);
     #[cfg(feature = "server")]
     if let Some(base) = cli.via_serve.clone() {
@@ -2053,28 +2065,44 @@ fn run_job_watch(
                 "--stall-timeout needs a direct connection: serve's status does not say how old it is",
             ));
         }
-        let interval = interval
-            .unwrap_or(Duration::from_secs(2))
-            .max(Duration::from_secs(1));
+        // serve's reads are open: no local connection details are needed.
+        let (profile_name, model) = serve_display_identity(cli);
+        let interval = interval.unwrap_or(Duration::from_secs(2));
         let deadline = std::time::Instant::now() + watch_timeout;
+        let gave_up = || {
+            CliError::new(
+                exit::VERIFY_TIMEOUT,
+                format!("gave up after {}s", watch_timeout.as_secs()),
+            )
+        };
         let status = loop {
-            let status = fetch_serve_status(&base)?;
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(gave_up());
+            }
+            let status = fetch_serve_status_within(&base, left.min(Duration::from_secs(5)))?;
+            // A status that arrives after the deadline is not taken as the answer.
+            if std::time::Instant::now() >= deadline {
+                return Err(gave_up());
+            }
             if matches!(job.step(&status, cli), WatchStep::Stop) {
                 break status;
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(CliError::new(
-                    exit::VERIFY_TIMEOUT,
-                    format!("gave up after {}s", watch_timeout.as_secs()),
-                ));
-            }
-            std::thread::sleep(interval);
+            std::thread::sleep(
+                interval.min(deadline.saturating_duration_since(std::time::Instant::now())),
+            );
         };
         return job.conclude(cli, status, model, profile_name);
     }
+    let (model, profile_name) = watch_identity(cli)?;
     let client = LanMqttClient::new(resolve_target(cli)?).with_timeout(watch_timeout);
     let stall = stall.unwrap_or(Duration::from_secs(120));
     let (state, end) = client.follow(interval, stall, |rs| {
+        // Deltas can come before the full answer to the opening pushall; a
+        // baseline taken from them would turn fields not sent yet into events.
+        if !rs.has_full_snapshot() {
+            return WatchStep::Continue;
+        }
         job.step(&PrinterStatus::from_state(rs.get()), cli)
     })?;
     if end == WatchEnd::Stalled {

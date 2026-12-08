@@ -1095,3 +1095,58 @@ fn job_watch_refuses_a_stall_timeout_it_cannot_honour_through_serve() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("--stall-timeout"));
 }
+
+#[test]
+fn job_watch_refuses_a_zero_interval_before_connecting() {
+    let cfg = tmp_cfg("watch-interval-zero");
+    let out = bambu(&cfg)
+        .args([
+            "--ip",
+            "127.0.0.1",
+            "--mqtt-port",
+            "9",
+            "--serial",
+            "X",
+            "--access-code",
+            "12345678",
+            "--model",
+            "a1mini",
+            "job",
+            "watch",
+            "--interval",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn job_watch_through_serve_needs_no_local_printer_details() {
+    let cfg = tmp_cfg("watch-serve-no-profile");
+    // No profile and no connection flags: the read goes to serve, which is not
+    // running, so this is a transport failure (7), not missing details (3).
+    let out = bambu(&cfg)
+        .args([
+            "--via-serve",
+            "http://127.0.0.1:9",
+            "job",
+            "watch",
+            "--watch-timeout",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

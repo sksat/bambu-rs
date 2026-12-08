@@ -116,6 +116,10 @@ fn is_meaningful(id: &PrintIdentity) -> bool {
 #[derive(Debug, Clone)]
 pub struct ReportState {
     state: Value,
+    /// Set once a full `pushall` answer has been merged. Until then the state
+    /// is only whatever deltas happened to arrive first, and a field missing
+    /// from it may simply not have been sent yet.
+    full: bool,
 }
 
 impl Default for ReportState {
@@ -129,7 +133,12 @@ impl ReportState {
     pub fn new() -> Self {
         Self {
             state: Value::Object(Map::new()),
+            full: false,
         }
+    }
+
+    pub fn has_full_snapshot(&self) -> bool {
+        self.full
     }
 
     /// Merge one report message (snapshot or delta) into the cached state.
@@ -141,6 +150,7 @@ impl ReportState {
     /// those carried-over fields — but only the ones this very message didn't set,
     /// so a report that brings its own fresh progress is trusted.
     pub fn apply(&mut self, message: Value) {
+        self.full |= is_full_snapshot_message(&message);
         let before = print_identity(&self.state);
         merge_into(&mut self.state, &message);
         let after = print_identity(&self.state);
@@ -169,6 +179,22 @@ impl ReportState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_delta_alone_is_not_a_full_picture() {
+        let mut rs = super::ReportState::new();
+        assert!(!rs.has_full_snapshot());
+        rs.apply(
+            serde_json::json!({ "print": { "command": "push_status", "msg": 1, "mc_percent": 5 } }),
+        );
+        assert!(!rs.has_full_snapshot());
+        rs.apply(serde_json::json!({ "print": { "command": "push_status", "msg": 0, "gcode_state": "PAUSE" } }));
+        assert!(rs.has_full_snapshot());
+        rs.apply(
+            serde_json::json!({ "print": { "command": "push_status", "msg": 1, "mc_percent": 6 } }),
+        );
+        assert!(rs.has_full_snapshot(), "stays true once seen");
+    }
+
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
