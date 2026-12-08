@@ -3172,6 +3172,9 @@ fn run_job_start_upload(
             "refusing to upload + start without --confirm (try --dry-run first)",
         ));
     }
+    // Before the first printer I/O: an unreadable explicit --hms-db must not
+    // leave an uploaded (or overwritten) file behind a command that then stops.
+    let table = if watch { watch_hms_table(cli)? } else { None };
     ensure_idle(cli)?;
 
     // Upload (guarding an accidental clobber), then start from the remote path.
@@ -3188,7 +3191,6 @@ fn run_job_start_upload(
     // Re-check: the upload above can take minutes, and the hook moves hardware.
     // A job started from the printer's screen (or another client) in that window
     // would otherwise be driven into by a plate swap.
-    let table = if watch { watch_hms_table(cli)? } else { None };
     ensure_idle(cli)?;
     run_pre_print_hook(cli, no_hooks)?;
     let client = connect_client(cli, 30)?;

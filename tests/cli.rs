@@ -1044,7 +1044,18 @@ fn an_unreadable_hms_db_stops_a_watched_command_before_it_reaches_the_printer() 
             "--watch",
             "--no-hooks",
         ][..],
+        &[
+            "job",
+            "start",
+            "--upload",
+            "local.gcode",
+            "--overwrite",
+            "--confirm",
+            "--watch",
+            "--no-hooks",
+        ][..],
     ] {
+        std::fs::write(cfg.join("local.gcode"), "G28\n").unwrap();
         let out = bambu(&cfg).args(base).args(cmd).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{cmd:?}: {err}");
