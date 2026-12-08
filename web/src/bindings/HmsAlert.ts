@@ -38,4 +38,10 @@ attr: number,
 /**
  * Raw `code` int.
  */
-raw_code: number, };
+raw_code: number, 
+/**
+ * Bambu's own text for this code, from its code table when one was loaded
+ * (see [`PrinterStatus::annotate`] and [`crate::core::hms_table`]). More
+ * than one entry means the table itself words the code several ways.
+ */
+descriptions?: Array<string>, };

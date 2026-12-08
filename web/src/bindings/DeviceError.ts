@@ -31,4 +31,10 @@ message: string | null,
  * bundle the full code→text table — sources conflict — so we point at the
  * authority instead, the same way [`crate::core::hms`] links to the wiki).
  */
-lookup_url: string, };
+lookup_url: string, 
+/**
+ * Bambu's own text for this code, from its code table when one was loaded
+ * (see [`PrinterStatus::annotate`] and [`crate::core::hms_table`]). More
+ * than one entry means the table itself words the code several ways.
+ */
+descriptions?: Array<string>, };

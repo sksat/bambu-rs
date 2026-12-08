@@ -15,7 +15,8 @@
 //! `HMS_0300_0100_0001_0007` = "heatbed temperature abnormal" is confirmed). We
 //! deliberately do **not** hardcode a severity-label table (sources conflict)
 //! nor bundle any code→text mapping (that would copy pybambu's data); the code
-//! string + a wiki URL are emitted instead.
+//! string + a wiki URL are emitted, and Bambu's own text is attached at run time
+//! from a table the user already has (see [`crate::core::hms_table`]).
 
 use serde_json::Value;
 

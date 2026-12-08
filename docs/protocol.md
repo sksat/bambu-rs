@@ -583,7 +583,8 @@ A device fault can surface via **`print_error`** (a single 32-bit code under
 `print_error = 0x0500C010` (module `0x05` = mainboard/storage) while `hms` was
 `[]`. So a status view must surface `print_error` in its own right; rendered as
 `0x{:08X}`. `sdcard: true` means a card is *present*, not that it is healthy.
-We don't bundle a `print_error`→text table (same rationale as HMS). **[observed]**
+We don't bundle a `print_error`→text table (same rationale as HMS); see
+[Code descriptions](#code-descriptions-from-bambus-own-table). **[observed]**
 
 ## Reboot (undocumented but accepted)
 
@@ -636,8 +637,27 @@ write on close) — fine for managing `.3mf`/timelapse files, not for partial I/
 `severity = code>>16`; `module = (attr>>24)&0xFF` (0x03 MC, 0x05 mainboard,
 0x07 AMS, 0x08 toolhead, 0x0C XCAM/LiDAR — X1-only). Severity *labels* are
 unresolved (pybambu vs wiki conflict), so we expose the raw value. Code text
-comes from Bambu's wiki, not a bundled table. **[spec]** (worked example
-`HMS_0300_0100_0001_0007` confirmed against the wiki).
+comes from Bambu's own table read at run time, not a bundled one. **[spec]**
+(worked example `HMS_0300_0100_0001_0007` confirmed against the wiki).
+
+## Code descriptions from Bambu's own table
+
+Bambu publishes a code→text table for both channels, and Bambu Studio caches it
+as `<config>/BambuStudio/hms/hms_<lang>_<device>.json`:
+`data.device_hms.<lang>[]` (16-hex `ecode` = `attr` and `code`) and
+`data.device_error.<lang>[]` (8-hex `ecode` = `print_error`), each row
+`{ecode, intro}`. `<device>` is a per-model key — the A1 mini's file is `_030`,
+matching the first three characters of its serial — so a Studio that has seen
+several models holds several files. **[observed]**
+
+The table is not a clean map: some codes appear more than once with different
+text (400 such codes in the A1 mini's HMS section), so every distinct text is
+kept and shown. Module byte `0x12`, still unnamed above, is mostly worded
+"AMS lite" there but not exclusively. **[observed]**
+
+`bambu` reads this file at run time (`--hms-db PATH`, otherwise Studio's cache
+for the profile's serial) and adds `descriptions` to `hms[]` and `error`; it is
+never copied into this repository.
 
 ## Open questions
 
