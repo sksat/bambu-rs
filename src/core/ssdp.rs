@@ -18,7 +18,8 @@ const NT_PREFIX: &str = "urn:bambulab-com:device:3dprinter";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Announcement {
-    /// `Location`; the printer sends the bare IP, not a URL.
+    /// `Location`, which the printer sends as a bare IP, not a URL; anything
+    /// else is rejected.
     pub ip: String,
     /// `USN`.
     pub serial: String,
@@ -56,14 +57,19 @@ pub fn parse_notify(datagram: &[u8]) -> Option<Announcement> {
             .filter_map(|l| l.split_once(':'))
             .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
             .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+            // Printed to a terminal later: a value carrying control characters
+            // is treated as absent rather than passed on.
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
     };
     let nt = header("NT")?;
     if !nt.to_ascii_lowercase().starts_with(NT_PREFIX) {
         return None;
     }
+    // Saved as a connection target by `discover --update-profile`, so anything
+    // but a bare address drops the announcement.
+    let ip: std::net::IpAddr = header("Location")?.parse().ok()?;
     Some(Announcement {
-        ip: header("Location")?,
+        ip: ip.to_string(),
         serial: header("USN")?,
         model_code: header("DevModel.bambu.com"),
         name: header("DevName.bambu.com"),
@@ -118,6 +124,35 @@ mod tests {
             None
         );
         assert_eq!(parse_notify(&[0xff, 0xfe]), None);
+    }
+
+    fn notify(extra: &str) -> String {
+        format!("NOTIFY * HTTP/1.1\r\nNT: urn:bambulab-com:device:3dprinter:1\r\n{extra}\r\n")
+    }
+
+    #[test]
+    fn control_characters_never_reach_a_field() {
+        // An unauthenticated sender must not get terminal escapes printed.
+        let a = parse_notify(
+            notify("Location: 192.0.2.1\r\nUSN: X\r\nDevName.bambu.com: \x1b[2Jpwned\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(a.name, None);
+        assert_eq!(
+            parse_notify(notify("Location: 192.0.2.1\r\nUSN: X\x07\r\n").as_bytes()),
+            None
+        );
+    }
+
+    #[test]
+    fn location_must_be_a_bare_ip_address() {
+        for bad in ["http://192.0.2.10/desc.xml", "printer.local", "192.0.2.300"] {
+            let n = notify(&format!("Location: {bad}\r\nUSN: X\r\n"));
+            assert_eq!(parse_notify(n.as_bytes()), None, "{bad}");
+        }
+        let v6 = parse_notify(notify("Location: 2001:db8::1\r\nUSN: X\r\n").as_bytes()).unwrap();
+        assert_eq!(v6.ip, "2001:db8::1");
     }
 
     #[test]

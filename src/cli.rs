@@ -1159,7 +1159,7 @@ struct DiscoveredView {
 
 fn run_discover(cli: &Cli, seconds: u64, update_profile: bool) -> Result<(), CliError> {
     let path = config_path()?;
-    let mut cfg = Config::load_or_default(&path)?;
+    let cfg = Config::load_or_default(&path)?;
     let selected = if update_profile {
         let name = selected_profile_name(cli, &cfg)?.ok_or_else(|| {
             CliError::new(
@@ -1237,7 +1237,19 @@ fn run_discover(cli: &Cli, seconds: u64, update_profile: bool) -> Result<(), Cli
             format!("profile {name}'s printer ({serial}) did not announce itself in {seconds}s"),
         ));
     };
-    let profile = cfg.printers.get_mut(&name).expect("checked above");
+    // Listening can take a while; re-read the config so an edit made meanwhile
+    // (another profile, a new access code) is kept, and only this IP changes.
+    let mut cfg = Config::load_or_default(&path)?;
+    let profile = cfg
+        .printers
+        .get_mut(&name)
+        .ok_or_else(|| CliError::from(ConfigError::UnknownProfile(name.clone())))?;
+    if profile.serial != serial {
+        return Err(CliError::new(
+            exit::VALIDATION,
+            format!("profile {name}'s serial changed while listening; not updating its ip"),
+        ));
+    }
     if profile.ip == heard.ip {
         eprintln!("{name}: ip already {}", heard.ip);
         return Ok(());
