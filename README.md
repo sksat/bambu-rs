@@ -55,7 +55,8 @@ bambu config show                   # the active profile (access code redacted)
 bambu status --json
 bambu status --watch
 bambu info                          # firmware + the resolved capabilities for this printer
-bambu hms                           # decode any health/maintenance (HMS) alerts
+bambu hms                           # decode any health/maintenance (HMS) alerts, with Bambu's
+                                    # own descriptions when Bambu Studio's table cache exists
 
 # files on the printer (FTPS): ls / upload / download / rm
 bambu file ls

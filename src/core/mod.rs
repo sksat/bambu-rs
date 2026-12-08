@@ -18,6 +18,7 @@ pub mod firmware;
 #[cfg(feature = "relay")]
 pub mod ftpd;
 pub mod hms;
+pub mod hms_table;
 pub mod model;
 #[cfg(feature = "relay")]
 pub mod mqtt;

@@ -222,4 +222,9 @@ upload: Upload | null,
  * Decoded HMS alerts (the device's primary fault/warning channel). Empty
  * when healthy; separate from `error`/`print_error`. See [`crate::core::hms`].
  */
-hms?: Array<HmsAlert>, };
+hms?: Array<HmsAlert>, 
+/**
+ * Version stamp of the code table the descriptions came from, set by
+ * [`PrinterStatus::annotate`]. `None` when no table was applied.
+ */
+hms_table_version?: string | null, };

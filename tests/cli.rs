@@ -1014,3 +1014,51 @@ fn a_camera_interval_that_would_panic_or_spin_is_refused_up_front() {
     }
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+#[test]
+fn an_unreadable_hms_db_stops_a_watched_command_before_it_reaches_the_printer() {
+    let cfg = tmp_cfg("hmsdb-before-send");
+    // Nothing answers at this address: reaching the printer would fail with
+    // exit 7, so exit 3 shows the table was checked first.
+    let base = [
+        "--ip",
+        "127.0.0.1",
+        "--mqtt-port",
+        "9",
+        "--serial",
+        "X",
+        "--access-code",
+        "12345678",
+        "--model",
+        "a1mini",
+        "--hms-db",
+        "/nonexistent/hms.json",
+    ];
+    for cmd in [
+        &["calibrate", "--confirm", "--watch"][..],
+        &[
+            "job",
+            "start",
+            "/x.gcode.3mf",
+            "--confirm",
+            "--watch",
+            "--no-hooks",
+        ][..],
+        &[
+            "job",
+            "start",
+            "--upload",
+            "local.gcode",
+            "--overwrite",
+            "--confirm",
+            "--watch",
+            "--no-hooks",
+        ][..],
+    ] {
+        std::fs::write(cfg.join("local.gcode"), "G28\n").unwrap();
+        let out = bambu(&cfg).args(base).args(cmd).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{cmd:?}: {err}");
+        assert!(err.contains("HMS table"), "{cmd:?}: {err}");
+    }
+}

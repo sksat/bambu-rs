@@ -130,6 +130,10 @@ impl LanMqttClient {
         }
     }
 
+    pub fn target(&self) -> &ResolvedTarget {
+        &self.target
+    }
+
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self

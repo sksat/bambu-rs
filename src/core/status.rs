@@ -11,6 +11,7 @@
 
 use crate::core::capability::{ChamberTemperature, HardwareFeatures};
 use crate::core::hms::{HmsEntry, Module, decode_report_hms};
+use crate::core::hms_table::HmsTable;
 use crate::core::stage::Stage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -189,6 +190,11 @@ pub struct PrinterStatus {
     /// when healthy; separate from `error`/`print_error`. See [`crate::core::hms`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hms: Vec<HmsAlert>,
+
+    /// Version stamp of the code table the descriptions came from, set by
+    /// [`PrinterStatus::annotate`]. `None` when no table was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hms_table_version: Option<String>,
 }
 
 /// One `lights_report` entry: an LED node and its mode (`on`/`off`).
@@ -252,6 +258,11 @@ pub struct HmsAlert {
     pub attr: u32,
     /// Raw `code` int.
     pub raw_code: u32,
+    /// Bambu's own text for this code, from its code table when one was loaded
+    /// (see [`PrinterStatus::annotate`] and [`crate::core::hms_table`]). More
+    /// than one entry means the table itself words the code several ways.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub descriptions: Vec<String>,
 }
 
 impl HmsAlert {
@@ -265,6 +276,7 @@ impl HmsAlert {
             wiki: e.wiki_url(),
             attr: e.attr,
             raw_code: e.code,
+            descriptions: Vec::new(),
         }
     }
 }
@@ -528,7 +540,23 @@ impl PrinterStatus {
                 .into_iter()
                 .map(HmsAlert::from_entry)
                 .collect(),
+            hms_table_version: None,
         }
+    }
+
+    /// Attach Bambu's own text for the active HMS alerts and `print_error` from
+    /// `table`. Kept apart from [`PrinterStatus::from_state`] so building a
+    /// status never depends on a table being around; a code the table lacks is
+    /// left undescribed.
+    pub fn annotate(&mut self, table: &HmsTable) {
+        for alert in &mut self.hms {
+            let entry = HmsEntry::new(alert.attr, alert.raw_code);
+            alert.descriptions = owned(table.hms(&entry).texts());
+        }
+        if let Some(err) = &mut self.error {
+            err.descriptions = owned(table.device_error(err.code as u32).texts());
+        }
+        self.hms_table_version = table.version().map(str::to_string);
     }
 
     /// The printer's current timelapse setting (`enable`/`disable`) from the
@@ -586,6 +614,11 @@ pub struct DeviceError {
     /// bundle the full code→text table — sources conflict — so we point at the
     /// authority instead, the same way [`crate::core::hms`] links to the wiki).
     pub lookup_url: String,
+    /// Bambu's own text for this code, from its code table when one was loaded
+    /// (see [`PrinterStatus::annotate`] and [`crate::core::hms_table`]). More
+    /// than one entry means the table itself words the code several ways.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub descriptions: Vec<String>,
 }
 
 /// On-screen text for the `print_error` codes we've confirmed on the real A1
@@ -614,6 +647,7 @@ impl DeviceError {
                 "https://e.bambulab.com/query.php?lang=en&e={:08X}",
                 code as u32
             ),
+            descriptions: Vec::new(),
         })
     }
 }
@@ -722,6 +756,10 @@ fn as_f64_loose(v: &Value) -> Option<f64> {
         _ => None,
     }?;
     n.is_finite().then_some(n)
+}
+
+fn owned(texts: Vec<&str>) -> Vec<String> {
+    texts.into_iter().map(str::to_string).collect()
 }
 
 /// Wire string for an HMS [`Module`]; unknown ids keep their hex so nothing is
@@ -1134,6 +1172,79 @@ mod tests {
         assert!(healthy.hms.is_empty());
         let v = serde_json::to_value(&healthy).unwrap();
         assert!(v.get("hms").is_none(), "empty hms should be skipped");
+    }
+
+    /// Synthetic table text in the real file's shape (see `core::hms_table`).
+    fn table() -> crate::core::hms_table::HmsTable {
+        crate::core::hms_table::HmsTable::parse(
+            r#"{ "ver": 7, "data": {
+                "device_hms": { "en": [
+                    { "ecode": "1200200000020006", "intro": "slot one could not feed" },
+                    { "ecode": "1800100000010003", "intro": "motor stuck" },
+                    { "ecode": "1800100000010003", "intro": "slot motor stuck" }
+                ] },
+                "device_error": { "en": [
+                    { "ecode": "12008016", "intro": "not extruding" }
+                ] }
+            } }"#,
+            "en",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn annotate_attaches_table_text_to_alerts_and_the_device_error() {
+        // The pause seen on the A1 mini: print_error 0x12008016 + HMS 1200-2000-0002-0006.
+        let mut st = PrinterStatus::from_state(&json!({ "print": {
+            "print_error": 0x1200_8016u32,
+            "hms": [ { "attr": 0x1200_2000u32, "code": 0x0002_0006u32 } ]
+        }}));
+        st.annotate(&table());
+        assert_eq!(st.hms[0].descriptions, vec!["slot one could not feed"]);
+        let err = st.error.as_ref().unwrap();
+        assert_eq!(err.descriptions, vec!["not extruding"]);
+        // The device-verified message is a separate channel and stays as it was.
+        assert_eq!(
+            err.message.as_deref(),
+            Some("the extruder isn't pushing filament out properly")
+        );
+        assert_eq!(st.hms_table_version.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn annotate_keeps_every_text_when_the_table_disagrees() {
+        let mut st = PrinterStatus::from_state(&json!({ "print": { "hms": [
+            { "attr": 0x1800_1000u32, "code": 0x0001_0003u32 }
+        ]}}));
+        st.annotate(&table());
+        assert_eq!(
+            st.hms[0].descriptions,
+            vec!["motor stuck", "slot motor stuck"]
+        );
+    }
+
+    #[test]
+    fn without_a_table_nothing_is_described_or_serialized() {
+        let st = PrinterStatus::from_state(&json!({ "print": {
+            "print_error": 0x0500_C010u32,
+            "hms": [ { "attr": 0x1200_2000u32, "code": 0x0002_0006u32 } ]
+        }}));
+        assert!(st.hms[0].descriptions.is_empty());
+        let v = serde_json::to_value(&st).unwrap();
+        assert!(v["hms"][0].get("descriptions").is_none());
+        assert!(v["error"].get("descriptions").is_none());
+        assert!(v.get("hms_table_version").is_none());
+    }
+
+    #[test]
+    fn annotate_leaves_unknown_codes_undescribed() {
+        let mut st = PrinterStatus::from_state(&json!({ "print": {
+            "print_error": 0x0500_C010u32,
+            "hms": [ { "attr": 0x0300_0100u32, "code": 0x0001_0007u32 } ]
+        }}));
+        st.annotate(&table());
+        assert!(st.hms[0].descriptions.is_empty());
+        assert!(st.error.as_ref().unwrap().descriptions.is_empty());
     }
 
     #[test]

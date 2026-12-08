@@ -57,7 +57,8 @@ bambu config show                   # 現在のプロファイル（アクセス
 bambu status --json
 bambu status --watch
 bambu info                          # firmware と、このプリンターの解決済み capability
-bambu hms                           # HMS（健全性・保守）アラートをデコード
+bambu hms                           # HMS（健全性・保守）アラートをデコード。Bambu Studio の
+                                    # 対応表キャッシュがあれば Bambu 公式の説明文も出す
 
 # プリンター上のファイル（FTPS）。ls / upload / download / rm
 bambu file ls
