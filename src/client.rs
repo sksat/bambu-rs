@@ -36,6 +36,11 @@ const MQTT_USER: &str = "bblp";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Backoff between reconnect attempts for a continuous (`reconnect`) watch.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// How long a watch without `--interval` waits for the answer to a
+/// connection's opening `pushall` before asking again. Until that connection
+/// has a full report, deltas alone may sit on stale or missing fields, and a
+/// lost answer would otherwise never be replaced.
+const SNAPSHOT_RETRY: Duration = Duration::from_secs(5);
 
 /// Errors from the I/O client. Messages never include the access code.
 #[derive(Debug, thiserror::Error)]
@@ -261,6 +266,14 @@ impl LanMqttClient {
                     return Err(e);
                 }
             };
+            // Per connection: what was merged before a drop is kept, but it is
+            // not fresh, so a reconnect waits for (and keeps asking for) its own
+            // full report rather than trusting the old one.
+            let mut fresh = false;
+            // An absolute time, not a sleep made per poll: the printer's own
+            // deltas arrive every couple of seconds and would keep restarting
+            // a fresh 5 s sleep before it ever fired.
+            let mut ask_at = tokio::time::Instant::now() + SNAPSHOT_RETRY;
 
             // The printer's autonomous push is slow (~2s, small deltas). With an
             // interval set, poll it like Bambu Studio does — send a periodic
@@ -279,6 +292,17 @@ impl LanMqttClient {
             loop {
                 // One step: a report (Some(Ok)), a connection error (Some(Err)),
                 // or a ticker fire that sent a pushall and yielded no data (None).
+                let have_full = fresh;
+                let ask_again = || async {
+                    let _ = client
+                        .publish(
+                            request_topic(&self.target.serial),
+                            QoS::AtMostOnce,
+                            false,
+                            Command::PushAll.to_payload("0").to_string(),
+                        )
+                        .await;
+                };
                 let step = async {
                     match ticker.as_mut() {
                         Some(t) => tokio::select! {
@@ -295,7 +319,15 @@ impl LanMqttClient {
                                 None
                             }
                         },
-                        None => Some(poll(&mut eventloop).await),
+                        None if have_full => Some(poll(&mut eventloop).await),
+                        None => tokio::select! {
+                            ev = poll(&mut eventloop) => Some(ev),
+                            _ = tokio::time::sleep_until(ask_at) => {
+                                ask_again().await;
+                                ask_at = tokio::time::Instant::now() + SNAPSHOT_RETRY;
+                                None
+                            }
+                        },
                     }
                 };
                 let polled = match deadline {
@@ -322,9 +354,14 @@ impl LanMqttClient {
                 if let Event::Incoming(Packet::Publish(p)) = ev
                     && let Ok(json) = serde_json::from_slice::<Value>(&p.payload)
                 {
+                    fresh |= is_full_snapshot_message(&json);
                     state.apply(json);
                     deadline = stall.map(|d| tokio::time::Instant::now() + d); // responsive: reset
-                    if state.pointer("/print").is_some()
+                    // Nothing is judged on a connection until it has its own full
+                    // report: before that, the merged state may mix this
+                    // connection's deltas with fields left from before a drop.
+                    if fresh
+                        && state.pointer("/print").is_some()
                         && matches!(on_update(&state), WatchStep::Stop)
                     {
                         return Ok((state, WatchEnd::Stopped));
