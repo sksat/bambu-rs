@@ -2047,6 +2047,13 @@ impl JobWatch {
     }
 }
 
+fn annotate(table: &Option<HmsTable>, mut st: PrinterStatus) -> PrinterStatus {
+    if let Some(t) = table {
+        st.annotate(t);
+    }
+    st
+}
+
 fn run_job_watch(
     cli: &Cli,
     through_errors: bool,
@@ -2071,6 +2078,7 @@ fn run_job_watch(
         }
         // serve's reads are open: no local connection details are needed.
         let (profile_name, model) = serve_display_identity(cli);
+        let table = serve_hms_table(cli)?;
         let interval = interval.unwrap_or(Duration::from_secs(2));
         let deadline = std::time::Instant::now() + watch_timeout;
         let gave_up = || {
@@ -2084,16 +2092,20 @@ fn run_job_watch(
             if left.is_zero() {
                 return Err(gave_up());
             }
-            let status = match fetch_serve_status_within(&base, left.min(Duration::from_secs(5))) {
-                Ok(s) => s,
-                // A request cut short by the deadline is the deadline, not a
-                // transport failure.
-                Err(_) if std::time::Instant::now() >= deadline => return Err(gave_up()),
-                Err(e) => return Err(e),
-            };
+            let mut status =
+                match fetch_serve_status_within(&base, left.min(Duration::from_secs(5))) {
+                    Ok(s) => s,
+                    // A request cut short by the deadline is the deadline, not a
+                    // transport failure.
+                    Err(_) if std::time::Instant::now() >= deadline => return Err(gave_up()),
+                    Err(e) => return Err(e),
+                };
             // A status that arrives after the deadline is not taken as the answer.
             if std::time::Instant::now() >= deadline {
                 return Err(gave_up());
+            }
+            if let Some(t) = &table {
+                status.annotate(t);
             }
             if matches!(job.step(&status, cli), WatchStep::Stop) {
                 break status;
@@ -2105,6 +2117,7 @@ fn run_job_watch(
         return job.conclude(cli, status, model, profile_name);
     }
     let (model, profile_name) = watch_identity(cli)?;
+    let table = watch_hms_table(cli)?;
     let client = LanMqttClient::new(resolve_target(cli)?).with_timeout(watch_timeout);
     let stall = stall.unwrap_or(Duration::from_secs(120));
     let (state, end) = client.follow(interval, stall, |rs| {
@@ -2113,7 +2126,7 @@ fn run_job_watch(
         if !rs.has_full_snapshot() {
             return WatchStep::Continue;
         }
-        job.step(&PrinterStatus::from_state(rs.get()), cli)
+        job.step(&annotate(&table, PrinterStatus::from_state(rs.get())), cli)
     })?;
     if end == WatchEnd::Stalled {
         return Err(CliError::new(
@@ -2123,7 +2136,7 @@ fn run_job_watch(
     }
     job.conclude(
         cli,
-        PrinterStatus::from_state(state.get()),
+        annotate(&table, PrinterStatus::from_state(state.get())),
         model,
         profile_name,
     )
