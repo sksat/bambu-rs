@@ -22,6 +22,11 @@ unscrubbed captures live in the git-ignored `captures/` directory.
   counter (not an echo of the request) — so command/effect correlation must use
   state predicates, not `sequence_id` matching; fan speeds are strings; `hms` is
   an empty array; `lights_report` is an array.
+- `ssdp-notify-n1.txt` — one SSDP `NOTIFY` datagram an A1 mini (`N1`, firmware
+  01.07.02.00) broadcast to UDP 2021, captured 2026-12-08. Byte layout kept
+  as received, including the `USN` line that ends in a bare LF where every
+  other line ends in CRLF. Scrubbed: `Location` (IP), `USN` (serial, the
+  device-key prefix `030` kept), `DevName`, `DevSignal`.
 
 ## Re-capturing
 

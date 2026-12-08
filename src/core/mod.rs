@@ -30,6 +30,7 @@ pub mod sequence;
 pub mod session;
 pub mod settle;
 pub mod slice;
+pub mod ssdp;
 pub mod stage;
 pub mod start;
 pub mod status;

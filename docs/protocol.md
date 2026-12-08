@@ -597,7 +597,8 @@ reconnection, not by an ACK. **[observed]**
 Two caveats, both observed when we used it to recover a wedged SD mount:
 
 - The printer may rejoin via DHCP on a **different IP** than before. A static
-  lease / DHCP reservation avoids this.
+  lease / DHCP reservation avoids this; otherwise see
+  [SSDP announcements](#ssdp-announcements) to find it again.
 - A reboot **clears the stale `print_error`** (`0x0500C010`) and idle reads work
   again — but on a genuinely failing SD card the fault **recurs on the next
   large read**: a print attempt set `0x0500C010` again and never started. So
@@ -628,6 +629,22 @@ Implication for a would-be **FUSE** mount: directory + metadata ops are fully
 covered (`LIST`/`SIZE`/`MDTM`), as are create/delete/rename/mkdir. The one gap is
 `REST`: no random access, so `read`/`write` must be **whole-file** (cache on open,
 write on close) — fine for managing `.3mf`/timelapse files, not for partial I/O.
+
+## SSDP announcements
+
+The A1 mini broadcasts an SSDP `NOTIFY` every few seconds, arriving on UDP
+**2021** from source port 1900 (`tests/fixtures/ssdp-notify-n1.txt`). `Location`
+is the bare IP (not a URL), `USN` is the serial, and vendor headers carry
+`DevModel.bambu.com` (`N1`), `DevName`, `DevConnect` (`lan`), `DevBind`
+(`free`), `DevVersion`, `DevSignal` (dBm). The `USN` line ends in a bare LF
+while every other line ends in CRLF. **[observed]**
+
+Nothing in it is authenticated, so `bambu discover` only reports where a serial
+claims to be; `--update-profile` writes that address into the profile whose
+serial matches, and only when asked. A connection that fails at the network
+level (refused, no route, timeout) exits 7 with a hint to run it. Listening
+uses `SO_REUSEADDR`/`SO_REUSEPORT` so it works while Bambu Studio holds the
+port. `serve --emulate` sends no announcements (see `server/emulate.rs`).
 
 ## HMS decode
 

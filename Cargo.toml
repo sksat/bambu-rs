@@ -166,6 +166,9 @@ rustls = { version = "0.23.40", default-features = false, features = ["ring", "l
 rustls-pki-types = "1.14.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+# SO_REUSEADDR/SO_REUSEPORT before bind for `bambu discover`, so listening for
+# printer announcements still works while Bambu Studio holds the same port.
+socket2 = { version = "0.6.4", features = ["all"] }
 # `deprecated` is needed for connect_secure_implicit — Bambu's FTPS is *implicit* on
 # port 990 (TLS from the start), not explicit AUTH-TLS. rustls-ring (not native-tls) so the
 # whole crate shares one TLS stack (see src/tls.rs) and needs no system/vendored OpenSSL.

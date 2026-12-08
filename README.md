@@ -55,6 +55,8 @@ bambu config show                   # the active profile (access code redacted)
 bambu status --json
 bambu status --watch
 bambu info                          # firmware + the resolved capabilities for this printer
+bambu discover --seconds 10         # printers announcing on this LAN (SSDP)
+bambu discover --seconds 10 --update-profile  # the profile's printer moved IP: follow it
 bambu hms                           # decode any health/maintenance (HMS) alerts, with Bambu's
                                     # own descriptions when Bambu Studio's table cache exists
 

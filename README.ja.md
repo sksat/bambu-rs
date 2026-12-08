@@ -57,6 +57,8 @@ bambu config show                   # 現在のプロファイル（アクセス
 bambu status --json
 bambu status --watch
 bambu info                          # firmware と、このプリンターの解決済み capability
+bambu discover --seconds 10         # LAN 上で名乗っているプリンター（SSDP）を一覧
+bambu discover --seconds 10 --update-profile  # DHCP で IP が変わったプロファイルを追従
 bambu hms                           # HMS（健全性・保守）アラートをデコード。Bambu Studio の
                                     # 対応表キャッシュがあれば Bambu 公式の説明文も出す
 

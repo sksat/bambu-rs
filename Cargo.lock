@@ -324,6 +324,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "socket2",
  "suppaftp",
  "tempfile",
  "thiserror 2.0.18",
