@@ -17,6 +17,8 @@ pub enum DiscoverError {
     Bind { port: u16, source: std::io::Error },
     #[error("receiving announcements failed: {0}")]
     Recv(std::io::Error),
+    #[error("a listening window of {0:?} is too long")]
+    Window(Duration),
 }
 
 /// Collect announcements for `window`, one per serial (the latest wins).
@@ -26,8 +28,10 @@ pub fn listen(
     window: Duration,
     stop_at_serial: Option<&str>,
 ) -> Result<Vec<Announcement>, DiscoverError> {
+    let deadline = Instant::now()
+        .checked_add(window)
+        .ok_or(DiscoverError::Window(window))?;
     let socket = bind(port).map_err(|source| DiscoverError::Bind { port, source })?;
-    let deadline = Instant::now() + window;
     let mut seen: BTreeMap<String, Announcement> = BTreeMap::new();
     let mut buf = [0u8; 2048];
     loop {
@@ -101,6 +105,14 @@ mod tests {
         sender.join().unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].ip, "192.0.2.10");
+    }
+
+    #[test]
+    fn a_window_past_the_clock_is_refused_not_a_panic() {
+        assert!(matches!(
+            listen(free_port(), Duration::MAX, None),
+            Err(DiscoverError::Window(_))
+        ));
     }
 
     #[test]

@@ -51,6 +51,9 @@ include = [
     # these, so a packaged crate that lacks them does not compile.
     "/tests/fixtures/pushall-n1-idle.json",
     "/tests/fixtures/get_version-a1mini.json",
+    # Read by the unit tests of core::ssdp and discover through include_bytes!,
+    # so a packaged crate's tests need it to compile.
+    "/tests/fixtures/ssdp-notify-n1.txt",
     "/web/src",
     "/web/index.html",
     "/web/package.json",

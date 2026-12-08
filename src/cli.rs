@@ -1182,7 +1182,13 @@ fn run_discover(cli: &Cli, seconds: u64, update_profile: bool) -> Result<(), Cli
         Duration::from_secs(seconds),
         selected.as_ref().map(|(_, s)| s.as_str()),
     )
-    .map_err(|e| CliError::new(exit::TRANSPORT, e.to_string()))?;
+    .map_err(|e| {
+        let code = match e {
+            crate::discover::DiscoverError::Window(_) => exit::VALIDATION,
+            _ => exit::TRANSPORT,
+        };
+        CliError::new(code, e.to_string())
+    })?;
 
     let views: Vec<DiscoveredView> = found
         .iter()
