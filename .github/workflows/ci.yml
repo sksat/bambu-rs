@@ -86,7 +86,9 @@ jobs:
   # the `bambu` binary with --features dashboard, builds the SPA, and drives
   # `serve --fake`). Needs both the Rust toolchain and Node/pnpm.
   frontend:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which Playwright 1.60 refuses to
+    # install Chromium on. Unpin once @playwright/test supports the new image.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web
