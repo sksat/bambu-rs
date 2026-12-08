@@ -1390,7 +1390,11 @@ fn watch_via_serve(cli: &Cli, base: &str, interval_secs: Option<u64>) -> Result<
             status.annotate(t);
         }
         emit_watch_change(&status, &mut last, cli, true);
-        emit_transitions(&status, &mut tracker, cli, true);
+        // serve answers with an empty status until its first report; a
+        // baseline taken from that would turn the real one into events.
+        if status.state().is_some() {
+            emit_transitions(&status, &mut tracker, cli, true);
+        }
         std::thread::sleep(interval);
     }
 }
@@ -2080,7 +2084,13 @@ fn run_job_watch(
             if left.is_zero() {
                 return Err(gave_up());
             }
-            let status = fetch_serve_status_within(&base, left.min(Duration::from_secs(5)))?;
+            let status = match fetch_serve_status_within(&base, left.min(Duration::from_secs(5))) {
+                Ok(s) => s,
+                // A request cut short by the deadline is the deadline, not a
+                // transport failure.
+                Err(_) if std::time::Instant::now() >= deadline => return Err(gave_up()),
+                Err(e) => return Err(e),
+            };
             // A status that arrives after the deadline is not taken as the answer.
             if std::time::Instant::now() >= deadline {
                 return Err(gave_up());

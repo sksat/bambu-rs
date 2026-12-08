@@ -1150,3 +1150,30 @@ fn job_watch_through_serve_needs_no_local_printer_details() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn job_watch_through_serve_ends_as_a_timeout_when_the_deadline_hits_a_request() {
+    // A serve that accepts and never answers: the only thing that can end the
+    // request is the watch deadline, and that must read as 6, not 7.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for c in listener.incoming().flatten() {
+            held.push(c);
+        }
+    });
+    let cfg = tmp_cfg("watch-serve-deadline");
+    let url = format!("http://127.0.0.1:{port}");
+    let out = bambu(&cfg)
+        .args(["--via-serve", &url, "job", "watch", "--watch-timeout", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
