@@ -1282,7 +1282,16 @@ fn run_status(
         // (runs until --timeout or Ctrl-C). Output goes to stdout.
         let client = LanMqttClient::new(target).with_timeout(Duration::from_secs(timeout_secs));
         let interval = interval_secs.map(Duration::from_secs);
-        return watch_to_terminal(&client, cli, model, profile_name, false, interval, true);
+        let table = load_hms_table(cli, Some(&client.target().serial))?;
+        return watch_to_terminal(
+            &client,
+            cli,
+            (model, profile_name),
+            false,
+            interval,
+            true,
+            table,
+        );
     }
 
     let table = load_hms_table(cli, Some(&target.serial))?;
@@ -1450,12 +1459,16 @@ fn load_hms_table(cli: &Cli, serial: Option<&str>) -> Result<Option<HmsTable>, C
     }
 }
 
-/// serve does not describe codes yet, so the reader does it with the serial of
-/// the profile it would otherwise use; reads via serve need no complete profile.
+/// serve does not describe codes yet, so the reader does. Only a table named
+/// with --hms-db is used: the local profile may not be the printer serve is
+/// watching, and its serial would pick another model's table.
 #[cfg(feature = "server")]
 fn serve_hms_table(cli: &Cli) -> Result<Option<HmsTable>, CliError> {
-    let serial = resolve_target(cli).ok().map(|t| t.serial);
-    load_hms_table(cli, serial.as_deref())
+    load_hms_table(cli, None)
+}
+
+fn watch_hms_table(cli: &Cli) -> Result<Option<HmsTable>, CliError> {
+    load_hms_table(cli, Some(&resolve_target(cli)?.serial))
 }
 
 fn describe_suffix(descriptions: &[String]) -> String {
@@ -1709,6 +1722,7 @@ struct WatchKey {
     nozzle: Option<i64>,
     bed: Option<i64>,
     error: Option<i64>,
+    hms: Vec<(u32, u32)>,
 }
 
 /// The change-trigger fields for `st`. Temperatures round to whole °C so each 1 °C
@@ -1722,19 +1736,27 @@ fn watch_key(st: &PrinterStatus) -> WatchKey {
         nozzle: st.nozzle_temper.map(|v| v.round() as i64),
         bed: st.bed_temper.map(|v| v.round() as i64),
         error: st.error.as_ref().map(|e| e.code),
+        hms: st.hms.iter().map(|a| (a.attr, a.raw_code)).collect(),
     }
 }
 
-/// One human progress line: `STATE  pct%  layer a/b  N…/… B…/…  ETA…  [stage]  ⚠err`.
+/// One human progress line: `STATE  pct%  layer a/b  N…/… B…/…  ETA…  [stage]  ⚠err  ⚠HMS…`.
 fn format_watch_line(st: &PrinterStatus) -> String {
     let stage = match (st.stg_cur, st.stage.as_deref()) {
         (Some(id), Some(name)) if !Stage(id).is_no_stage() => format!("  [{name}]"),
         _ => String::new(),
     };
-    let err = match &st.error {
+    let mut err = match &st.error {
         Some(e) => format!("  ⚠ {}{}", e.hex, describe_suffix(&e.descriptions)),
         None => String::new(),
     };
+    for a in &st.hms {
+        err.push_str(&format!(
+            "  ⚠ HMS {}{}",
+            a.code_hyphen,
+            describe_suffix(&a.descriptions)
+        ));
+    }
     // Nozzle/bed as current°→target° (target omitted when off/unset).
     let temp = |cur: Option<f64>, tgt: Option<f64>| match cur {
         Some(c) => match tgt.filter(|t| *t > 0.0) {
@@ -1789,14 +1811,13 @@ fn emit_watch_change(st: &PrinterStatus, last: &mut Option<WatchKey>, cli: &Cli,
 fn watch_to_terminal(
     client: &LanMqttClient,
     cli: &Cli,
-    model: String,
-    profile_name: Option<String>,
+    (model, profile_name): (String, Option<String>),
     exit_status: bool,
     interval: Option<Duration>,
     continuous: bool,
+    table: Option<HmsTable>,
 ) -> Result<(), CliError> {
     let mut last: Option<WatchKey> = None;
-    let table = load_hms_table(cli, Some(&client.target().serial))?;
     let annotated = |state: &ReportState| {
         let mut st = PrinterStatus::from_state(state.get());
         if let Some(t) = &table {
@@ -3005,6 +3026,9 @@ fn run_job(cli: &Cli, action: &JobAction) -> Result<(), CliError> {
                     "refusing to start a print without --confirm (try --dry-run first)",
                 ));
             }
+            // Load the code table before anything moves: an explicit --hms-db
+            // that cannot be read must stop the command, not the watch after it.
+            let table = if *watch { watch_hms_table(cli)? } else { None };
             ensure_idle(cli)?;
             run_pre_print_hook(cli, *no_hooks)?;
             let client = connect_client(cli, 30)?;
@@ -3020,11 +3044,11 @@ fn run_job(cli: &Cli, action: &JobAction) -> Result<(), CliError> {
                 watch_to_terminal(
                     &watcher,
                     cli,
-                    model,
-                    profile_name,
+                    (model, profile_name),
                     true,
                     watch_interval,
                     false,
+                    table,
                 )
             } else {
                 report_command_outcome(cli, outcome)
@@ -3164,6 +3188,7 @@ fn run_job_start_upload(
     // Re-check: the upload above can take minutes, and the hook moves hardware.
     // A job started from the printer's screen (or another client) in that window
     // would otherwise be driven into by a plate swap.
+    let table = if watch { watch_hms_table(cli)? } else { None };
     ensure_idle(cli)?;
     run_pre_print_hook(cli, no_hooks)?;
     let client = connect_client(cli, 30)?;
@@ -3176,11 +3201,11 @@ fn run_job_start_upload(
         watch_to_terminal(
             &watcher,
             cli,
-            model,
-            profile_name,
+            (model, profile_name),
             true,
             interval.map(Duration::from_secs),
             false,
+            table,
         )
     } else {
         report_command_outcome(cli, outcome)
@@ -3643,6 +3668,11 @@ fn run_calibrate(cli: &Cli, args: &CalibrateArgs) -> Result<(), CliError> {
             "calibration moves the hardware; needs --confirm (try --dry-run first)",
         ));
     }
+    let table = if args.watch {
+        watch_hms_table(cli)?
+    } else {
+        None
+    };
     ensure_idle(cli)?;
     let client = connect_client(cli, 20)?;
     eprintln!("starting calibration: {what} …");
@@ -3657,11 +3687,11 @@ fn run_calibrate(cli: &Cli, args: &CalibrateArgs) -> Result<(), CliError> {
         watch_to_terminal(
             &watcher,
             cli,
-            model,
-            profile_name,
+            (model, profile_name),
             false,
             watch_interval,
             false,
+            table,
         )
     } else {
         report_command_outcome(cli, outcome)
@@ -5008,6 +5038,24 @@ mod tests {
         assert!(watch_key(&noz(215.1)) == watch_key(&noz(215.4)));
         // a full-degree step is a new key (prints, so heating stays visible)
         assert!(watch_key(&noz(215.0)) != watch_key(&noz(216.0)));
+    }
+
+    #[test]
+    fn an_hms_only_alert_shows_in_the_watch_line_and_changes_the_key() {
+        use super::{format_watch_line, watch_key};
+        use crate::core::status::PrinterStatus;
+        let quiet = PrinterStatus::from_state(&serde_json::json!({ "print": {
+            "gcode_state": "RUNNING", "print_error": 0, "hms": []
+        }}));
+        let mut alerting = PrinterStatus::from_state(&serde_json::json!({ "print": {
+            "gcode_state": "RUNNING", "print_error": 0,
+            "hms": [ { "attr": 0x1200_2000u32, "code": 0x0002_0006u32 } ]
+        }}));
+        alerting.hms[0].descriptions = vec!["slot one could not feed".into()];
+        assert!(watch_key(&quiet) != watch_key(&alerting));
+        let line = format_watch_line(&alerting);
+        assert!(line.contains("HMS 1200-2000-0002-0006"), "{line}");
+        assert!(line.contains("slot one could not feed"), "{line}");
     }
 
     #[test]
