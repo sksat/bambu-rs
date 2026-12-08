@@ -56,6 +56,15 @@ pub trait StatusSource {
     fn fetch_snapshot(&self) -> Result<ReportState, ClientError>;
 }
 
+/// Why a reconnecting watch ([`LanMqttClient::follow`]) returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// The callback returned [`WatchStep::Stop`].
+    Stopped,
+    /// No report arrived within the stall window, reconnects included.
+    Stalled,
+}
+
 /// Whether [`LanMqttClient::watch`] should keep watching or stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchStep {
@@ -226,7 +235,7 @@ impl LanMqttClient {
         reconnect: bool,
         stall: Option<Duration>,
         mut on_update: F,
-    ) -> Result<ReportState, ClientError> {
+    ) -> Result<(ReportState, WatchEnd), ClientError> {
         // Merged state persists across reconnects so a continuous monitor keeps
         // a coherent picture through a printer reboot / Wi-Fi blip.
         let mut state = ReportState::new();
@@ -247,7 +256,7 @@ impl LanMqttClient {
                         continue 'reconnect;
                     }
                     if reconnect {
-                        return Ok(state); // stalled out while reconnecting
+                        return Ok((state, WatchEnd::Stalled));
                     }
                     return Err(e);
                 }
@@ -292,7 +301,7 @@ impl LanMqttClient {
                 let polled = match deadline {
                     Some(dl) => match tokio::time::timeout_at(dl, step).await {
                         Ok(v) => v,
-                        Err(_) => return Ok(state), // no report within the stall window
+                        Err(_) => return Ok((state, WatchEnd::Stalled)),
                     },
                     None => step.await,
                 };
@@ -305,7 +314,7 @@ impl LanMqttClient {
                             continue 'reconnect;
                         }
                         if reconnect {
-                            return Ok(state);
+                            return Ok((state, WatchEnd::Stalled));
                         }
                         return Err(e);
                     }
@@ -318,7 +327,7 @@ impl LanMqttClient {
                     if state.pointer("/print").is_some()
                         && matches!(on_update(&state), WatchStep::Stop)
                     {
-                        return Ok(state);
+                        return Ok((state, WatchEnd::Stopped));
                     }
                 }
             }
@@ -335,6 +344,21 @@ impl LanMqttClient {
         on_update: F,
     ) -> Result<ReportState, ClientError> {
         self.run_with_timeout(self.watch_async(interval, false, None, on_update))
+            .map(|(state, _)| state)
+    }
+
+    /// Watch until `on_update` stops it, **reconnecting** through drops, for at
+    /// most the client's `timeout` in total. Ends as [`WatchEnd::Stalled`] once
+    /// no report has arrived for `stall` — a print that runs for hours outlives
+    /// Wi-Fi blips, but a printer that is gone is not waited on forever. For
+    /// `job watch`.
+    pub fn follow<F: FnMut(&ReportState) -> WatchStep>(
+        &self,
+        interval: Option<Duration>,
+        stall: Duration,
+        on_update: F,
+    ) -> Result<(ReportState, WatchEnd), ClientError> {
+        self.run_with_timeout(self.watch_async(interval, true, Some(stall), on_update))
     }
 
     /// Continuously monitor: like [`watch`](Self::watch) but **never stops on
@@ -352,6 +376,7 @@ impl LanMqttClient {
             .build()
             .map_err(|e| ClientError::Runtime(e.to_string()))?;
         rt.block_on(self.watch_async(interval, true, Some(self.timeout), on_update))
+            .map(|(state, _)| state)
     }
 
     /// Drive **one long-lived connection** that streams reports out and

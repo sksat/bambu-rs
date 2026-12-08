@@ -1062,3 +1062,36 @@ fn an_unreadable_hms_db_stops_a_watched_command_before_it_reaches_the_printer() 
         assert!(err.contains("HMS table"), "{cmd:?}: {err}");
     }
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn job_watch_refuses_a_stall_timeout_it_cannot_honour_through_serve() {
+    let cfg = tmp_cfg("watch-stall-serve");
+    let out = bambu(&cfg)
+        .args([
+            "--ip",
+            "127.0.0.1",
+            "--serial",
+            "X",
+            "--access-code",
+            "12345678",
+            "--model",
+            "a1mini",
+            // Nothing listens here: the refusal must come before any connection.
+            "--via-serve",
+            "http://127.0.0.1:9",
+            "job",
+            "watch",
+            "--stall-timeout",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--stall-timeout"));
+}

@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::camera::{CameraClient, CameraError};
 use crate::client::{
     ClientError, CommandOutcome, LanMqttClient, SequenceRun, SettleOutcome, StatusSource,
-    VerifyStage, WatchStep,
+    VerifyStage, WatchEnd, WatchStep,
 };
 use crate::config::{self, Config, ConfigError, Overrides, Profile, ResolvedTarget};
 use crate::core::capability::{self, ControlAssessment, ControlRefusal};
@@ -34,6 +34,7 @@ use crate::core::start::{self, PrintStartParams};
 use crate::core::status::{GcodeState, PrinterStatus};
 use crate::core::timelapse::{ActivityAction, CaptureAction, CaptureSession, PrintActivitySession};
 use crate::core::version::Module;
+use crate::core::watch::{Tracker, Transition};
 use crate::ftp::{FtpError, FtpsClient};
 use crate::hms_db::{self, HmsDbError};
 use crate::park::{DECODE_H, DECODE_W, ParkCapture, ParkEvent, run_park_camera};
@@ -573,6 +574,31 @@ enum JobAction {
         watch_timeout: u64,
         /// With --watch, poll every N seconds (sends `pushall`) for a higher
         /// data rate, like Bambu Studio. Default: passive.
+        #[arg(long)]
+        interval: Option<u64>,
+    },
+    /// Follow the job that is already running — e.g. after a pause was
+    /// resumed — reconnecting through drops, and report pauses, resumes and
+    /// device errors as they happen. Exits like `job start --watch`: 0 when the
+    /// job finishes, 1 when it fails, 8 when a device error appears; 3 when no
+    /// job is running, 6 when the printer stops reporting. A pause without a
+    /// device error (one from the screen, say) is reported and watched through.
+    Watch {
+        /// Keep watching through device errors, reporting each, instead of
+        /// exiting with 8 on the first one.
+        #[arg(long)]
+        through_errors: bool,
+        /// Give up after this many seconds in total (default 6h).
+        #[arg(long, default_value_t = 21600)]
+        watch_timeout: u64,
+        /// Give up once no report has arrived for this many seconds, reconnect
+        /// attempts included (default 2m). Direct connections only: serve's
+        /// status does not say how old it is, so with --via-serve this is
+        /// refused rather than ignored.
+        #[arg(long)]
+        stall_timeout: Option<u64>,
+        /// Poll every N seconds (sends `pushall`) for a higher data rate.
+        /// Default: passive. With --via-serve, the poll interval (default 2s).
         #[arg(long)]
         interval: Option<u64>,
     },
@@ -1357,12 +1383,14 @@ fn watch_via_serve(cli: &Cli, base: &str, interval_secs: Option<u64>) -> Result<
     let interval = Duration::from_secs(interval_secs.unwrap_or(2).max(1));
     let mut last: Option<WatchKey> = None;
     let table = serve_hms_table(cli)?;
+    let mut tracker = Tracker::new();
     loop {
         let mut status = fetch_serve_status(base)?;
         if let Some(t) = &table {
             status.annotate(t);
         }
         emit_watch_change(&status, &mut last, cli, true);
+        emit_transitions(&status, &mut tracker, cli, true);
         std::thread::sleep(interval);
     }
 }
@@ -1825,9 +1853,11 @@ fn watch_to_terminal(
         }
         st
     };
+    let mut tracker = Tracker::new();
     let mut on_update = |state: &ReportState| -> WatchStep {
         let st = annotated(state);
         emit_watch_change(&st, &mut last, cli, continuous);
+        emit_transitions(&st, &mut tracker, cli, continuous);
         // A continuous monitor never stops on its own (runs until timeout / Ctrl-C).
         if continuous {
             return WatchStep::Continue;
@@ -1856,7 +1886,25 @@ fn watch_to_terminal(
         return Ok(());
     }
 
-    let status = annotated(&final_state);
+    conclude_watch(
+        cli,
+        annotated(&final_state),
+        model,
+        profile_name,
+        exit_status,
+    )
+}
+
+/// The end of a watch to completion: print the final snapshot, then turn it
+/// into the exit code — a device error is 8 whatever `exit_status` says, and
+/// `exit_status` makes FAILED a 1.
+fn conclude_watch(
+    cli: &Cli,
+    status: PrinterStatus,
+    model: String,
+    profile_name: Option<String>,
+    exit_status: bool,
+) -> Result<(), CliError> {
     let error = status.error.clone();
     let failed = status.state() == Some(GcodeState::Failed);
     let output = StatusOutput {
@@ -1887,6 +1935,160 @@ fn watch_to_terminal(
         ));
     }
     Ok(())
+}
+
+/// A line per [`Transition`] since the previous snapshot. They go where the
+/// progress lines go; a continuous monitor under `--json` emits them as NDJSON
+/// objects with an `event` field, next to the status objects.
+fn emit_transitions(st: &PrinterStatus, tracker: &mut Tracker, cli: &Cli, continuous: bool) {
+    for t in tracker.observe(st) {
+        if continuous && want_json(cli) {
+            if let Ok(j) = serde_json::to_string(&t) {
+                println!("{j}");
+            }
+        } else if continuous {
+            println!("{}", transition_line(&t));
+        } else {
+            eprintln!("{}", transition_line(&t));
+        }
+    }
+}
+
+fn transition_line(t: &Transition) -> String {
+    let err = |e: &crate::core::status::DeviceError| format!("print_error {}", e.hex);
+    match t {
+        Transition::Paused { error, hms } => {
+            let mut why: Vec<String> = error.iter().map(err).collect();
+            why.extend(hms.iter().map(|a| format!("HMS {}", a.code_hyphen)));
+            if why.is_empty() {
+                "▶ paused".to_string()
+            } else {
+                format!("▶ paused ({})", why.join(", "))
+            }
+        }
+        Transition::Resumed => "▶ resumed (the printer does not report whether from its screen, \
+             a client, or its own retry)"
+            .to_string(),
+        Transition::ErrorRaised(e) => format!("▶ {} raised", err(e)),
+        Transition::ErrorCleared(e) => format!("▶ {} cleared", err(e)),
+        Transition::HmsRaised(a) => format!("▶ HMS {} raised", a.code_hyphen),
+        Transition::HmsCleared(a) => format!("▶ HMS {} cleared", a.code_hyphen),
+    }
+}
+
+/// Decides, snapshot by snapshot, how `job watch` goes on. Shared by the MQTT
+/// and the `--via-serve` paths.
+struct JobWatch {
+    through_errors: bool,
+    tracker: Tracker,
+    last: Option<WatchKey>,
+    started: bool,
+    /// The printer's state when it turned out no job was running.
+    no_job: Option<String>,
+}
+
+impl JobWatch {
+    fn new(through_errors: bool) -> Self {
+        Self {
+            through_errors,
+            tracker: Tracker::new(),
+            last: None,
+            started: false,
+            no_job: None,
+        }
+    }
+
+    fn step(&mut self, st: &PrinterStatus, cli: &Cli) -> WatchStep {
+        // Deltas can arrive before the full snapshot; judge nothing until the
+        // state is known, or a field that has not arrived yet reads as cleared.
+        let Some(state) = st.state() else {
+            return WatchStep::Continue;
+        };
+        if !self.started {
+            self.started = true;
+            if is_watch_terminal(state) {
+                self.no_job = st.gcode_state.clone();
+                return WatchStep::Stop;
+            }
+        }
+        emit_watch_change(st, &mut self.last, cli, false);
+        emit_transitions(st, &mut self.tracker, cli, false);
+        if is_watch_terminal(state) || (!self.through_errors && st.error.is_some()) {
+            return WatchStep::Stop;
+        }
+        WatchStep::Continue
+    }
+
+    fn conclude(
+        self,
+        cli: &Cli,
+        status: PrinterStatus,
+        model: String,
+        profile_name: Option<String>,
+    ) -> Result<(), CliError> {
+        if let Some(state) = self.no_job {
+            return Err(CliError::new(
+                exit::VALIDATION,
+                format!("no job is running (the printer is {state})"),
+            ));
+        }
+        conclude_watch(cli, status, model, profile_name, true)
+    }
+}
+
+fn run_job_watch(
+    cli: &Cli,
+    through_errors: bool,
+    watch_timeout: Duration,
+    stall: Option<Duration>,
+    interval: Option<Duration>,
+) -> Result<(), CliError> {
+    let (model, profile_name) = watch_identity(cli)?;
+    let mut job = JobWatch::new(through_errors);
+    #[cfg(feature = "server")]
+    if let Some(base) = cli.via_serve.clone() {
+        if stall.is_some() {
+            return Err(CliError::new(
+                exit::VALIDATION,
+                "--stall-timeout needs a direct connection: serve's status does not say how old it is",
+            ));
+        }
+        let interval = interval
+            .unwrap_or(Duration::from_secs(2))
+            .max(Duration::from_secs(1));
+        let deadline = std::time::Instant::now() + watch_timeout;
+        let status = loop {
+            let status = fetch_serve_status(&base)?;
+            if matches!(job.step(&status, cli), WatchStep::Stop) {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(CliError::new(
+                    exit::VERIFY_TIMEOUT,
+                    format!("gave up after {}s", watch_timeout.as_secs()),
+                ));
+            }
+            std::thread::sleep(interval);
+        };
+        return job.conclude(cli, status, model, profile_name);
+    }
+    let client = LanMqttClient::new(resolve_target(cli)?).with_timeout(watch_timeout);
+    let stall = stall.unwrap_or(Duration::from_secs(120));
+    let (state, end) = client.follow(interval, stall, |rs| {
+        job.step(&PrinterStatus::from_state(rs.get()), cli)
+    })?;
+    if end == WatchEnd::Stalled {
+        return Err(CliError::new(
+            exit::VERIFY_TIMEOUT,
+            format!("no report from the printer for {}s", stall.as_secs()),
+        ));
+    }
+    job.conclude(
+        cli,
+        PrinterStatus::from_state(state.get()),
+        model,
+        profile_name,
+    )
 }
 
 /// Resolve `(model string, profile name)` for status/watch output headers,
@@ -3054,6 +3256,18 @@ fn run_job(cli: &Cli, action: &JobAction) -> Result<(), CliError> {
                 report_command_outcome(cli, outcome)
             }
         }
+        JobAction::Watch {
+            through_errors,
+            watch_timeout,
+            stall_timeout,
+            interval,
+        } => run_job_watch(
+            cli,
+            *through_errors,
+            Duration::from_secs(*watch_timeout),
+            stall_timeout.map(Duration::from_secs),
+            interval.map(Duration::from_secs),
+        ),
         JobAction::Pause { confirm } => job_control(cli, ProtoCommand::Pause, *confirm),
         JobAction::Resume { confirm } => job_control(cli, ProtoCommand::Resume, *confirm),
         JobAction::Stop { confirm } => job_control(cli, ProtoCommand::Stop, *confirm),
