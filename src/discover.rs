@@ -69,6 +69,12 @@ pub fn listen(
 
 fn bind(port: u16) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    // Sharing the port with Bambu Studio: the printer's announcements are
+    // broadcasts, which Linux copies to every socket bound here, reuse-port
+    // group or not (checked on the A1 mini: two `bambu discover` and a socat
+    // listening at once all heard it). Only unicast is load-balanced across a
+    // SO_REUSEPORT group, which is why the CLI tests send each test datagram
+    // from a fresh source socket.
     socket.set_reuse_address(true)?;
     #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
     socket.set_reuse_port(true)?;
