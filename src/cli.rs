@@ -136,13 +136,15 @@ enum Command {
     Info,
     /// List printers announcing themselves on this LAN (SSDP on UDP 2021).
     /// Announcements are unauthenticated: this shows where a printer claims to
-    /// be, and the access code still gates every connection.
+    /// be, and the access code still gates every connection. Listing exits 0
+    /// whatever is heard; only --update-profile has a printer it must hear.
     Discover {
         /// How long to listen. The A1 mini announces every few seconds.
         #[arg(long)]
         seconds: u64,
         /// Write the address announced for the selected profile's serial into
-        /// that profile — for a printer whose DHCP lease moved.
+        /// that profile — for a printer whose DHCP lease moved. Exits 6, writing
+        /// nothing, if that printer is not heard within --seconds.
         #[arg(long)]
         update_profile: bool,
     },
