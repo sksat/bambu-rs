@@ -74,6 +74,8 @@ bambu job start /cache/model.gcode.3mf --plate 1 --ams-map 0 \
 
 # ローカルファイルをアップロードしてそのまま印刷
 bambu job start ./model.gcode.3mf --upload --plate 1 --confirm --watch
+bambu job watch                     # 実行中のジョブを後から監視（一時停止を再開した後など）。一時停止・
+                                    # 再開・エラーを報告、終了コードは完了 0、失敗 1、デバイスエラー 8
 ```
 
 状態の読み取りは、接続して snapshot を取るだけで、フラグも事前確認も要りません。

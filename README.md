@@ -72,6 +72,8 @@ bambu job start /cache/model.gcode.3mf --plate 1 --ams-map 0 \
 
 # or upload a local file and start it in one step
 bambu job start ./model.gcode.3mf --upload --plate 1 --confirm --watch
+bambu job watch                     # follow the running job (e.g. after resuming a pause): reports
+                                    # pauses/resumes/errors, exits 0 done, 1 failed, 8 device error
 ```
 
 Reading state takes no flags and no checks — just a connect and a snapshot. Physical actions

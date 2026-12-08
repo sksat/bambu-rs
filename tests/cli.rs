@@ -1062,3 +1062,118 @@ fn an_unreadable_hms_db_stops_a_watched_command_before_it_reaches_the_printer() 
         assert!(err.contains("HMS table"), "{cmd:?}: {err}");
     }
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn job_watch_refuses_a_stall_timeout_it_cannot_honour_through_serve() {
+    let cfg = tmp_cfg("watch-stall-serve");
+    let out = bambu(&cfg)
+        .args([
+            "--ip",
+            "127.0.0.1",
+            "--serial",
+            "X",
+            "--access-code",
+            "12345678",
+            "--model",
+            "a1mini",
+            // Nothing listens here: the refusal must come before any connection.
+            "--via-serve",
+            "http://127.0.0.1:9",
+            "job",
+            "watch",
+            "--stall-timeout",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--stall-timeout"));
+}
+
+#[test]
+fn job_watch_refuses_a_zero_interval_before_connecting() {
+    let cfg = tmp_cfg("watch-interval-zero");
+    let out = bambu(&cfg)
+        .args([
+            "--ip",
+            "127.0.0.1",
+            "--mqtt-port",
+            "9",
+            "--serial",
+            "X",
+            "--access-code",
+            "12345678",
+            "--model",
+            "a1mini",
+            "job",
+            "watch",
+            "--interval",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn job_watch_through_serve_needs_no_local_printer_details() {
+    let cfg = tmp_cfg("watch-serve-no-profile");
+    // No profile and no connection flags: the read goes to serve, which is not
+    // running, so this is a transport failure (7), not missing details (3).
+    let out = bambu(&cfg)
+        .args([
+            "--via-serve",
+            "http://127.0.0.1:9",
+            "job",
+            "watch",
+            "--watch-timeout",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn job_watch_through_serve_ends_as_a_timeout_when_the_deadline_hits_a_request() {
+    // A serve that accepts and never answers: the only thing that can end the
+    // request is the watch deadline, and that must read as 6, not 7.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for c in listener.incoming().flatten() {
+            held.push(c);
+        }
+    });
+    let cfg = tmp_cfg("watch-serve-deadline");
+    let url = format!("http://127.0.0.1:{port}");
+    let out = bambu(&cfg)
+        .args(["--via-serve", &url, "job", "watch", "--watch-timeout", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -36,3 +36,4 @@ pub mod status;
 pub mod timelapse;
 pub mod verify;
 pub mod version;
+pub mod watch;

@@ -621,3 +621,66 @@ fn a_client_plays_a_game_through_the_printers_own_controls() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// `job watch` against the synthetic printer, whose job never ends: it attaches
+/// to the running job, reports progress, and gives up at its deadline with the
+/// timeout exit code — not as a finished job.
+#[test]
+fn job_watch_follows_a_running_job_until_its_deadline() {
+    let mqtt = free_port();
+    let _printer = spawn(
+        "synthetic printer",
+        &[
+            "--serial",
+            SERIAL,
+            "--access-code",
+            CODE,
+            "serve",
+            "--fake",
+            "--port",
+            &free_port().to_string(),
+            "--emulate",
+            "--emulate-host",
+            "127.0.0.1",
+            "--emulate-port",
+            &mqtt.to_string(),
+            "--emulate-ftp-port",
+            &free_port().to_string(),
+            "--emulate-detect-port",
+            &free_port().to_string(),
+            "--emulate-detect-tls-port",
+            &free_port().to_string(),
+        ],
+    );
+    wait_for_port(mqtt, "the synthetic printer");
+
+    let out = bin()
+        .args([
+            "--ip",
+            "127.0.0.1",
+            "--mqtt-port",
+            &mqtt.to_string(),
+            "--serial",
+            SERIAL,
+            "--access-code",
+            CODE,
+            "--model",
+            "a1mini",
+            "job",
+            "watch",
+            "--watch-timeout",
+            "4",
+        ])
+        .env_remove("BAMBU_IP")
+        .env_remove("BAMBU_MQTT_PORT")
+        .env(
+            "XDG_CONFIG_HOME",
+            std::env::temp_dir().join("bambu-e2e-none"),
+        )
+        .current_dir(std::env::temp_dir())
+        .output()
+        .expect("running bambu job watch");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "stderr:\n{stderr}");
+    assert!(stderr.contains("RUNNING"), "no progress line:\n{stderr}");
+}
