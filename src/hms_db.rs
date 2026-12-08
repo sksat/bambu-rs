@@ -50,7 +50,9 @@ pub fn load(path: &Path, lang: &str) -> Result<LoadedTable, HmsDbError> {
 /// `None` for a serial too short to carry the device key.
 pub fn studio_file_name(lang: &str, serial: &str) -> Option<String> {
     let key = serial.get(..3)?;
-    Some(format!("hms_{lang}_{}.json", key.to_ascii_lowercase()))
+    // Bambu Studio's HMSQuery::get_hms_file uses the serial's first three
+    // characters as they are (`hms_en_01P.json` for a P1S).
+    Some(format!("hms_{lang}_{key}.json"))
 }
 
 /// Where Studio's cache would be, for each config root, in order.
@@ -105,6 +107,12 @@ mod tests {
             Some("hms_en_030.json".into())
         );
         assert_eq!(studio_file_name("en", "03"), None);
+        // Studio keeps the key's case (P1S serials start `01P`), and the
+        // cache directory may be on a case-sensitive filesystem.
+        assert_eq!(
+            studio_file_name("en", "01P00A000000000"),
+            Some("hms_en_01P.json".into())
+        );
     }
 
     #[test]
