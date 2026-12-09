@@ -1,0 +1,2 @@
+# Byte-exact capture: its CRLF/LF mix is the point.
+tests/fixtures/ssdp-notify-n1.txt -text

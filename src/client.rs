@@ -12,7 +12,8 @@
 use std::time::Duration;
 
 use rumqttc::{
-    AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration, Transport,
+    AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration,
+    Transport,
 };
 use serde_json::Value;
 
@@ -44,6 +45,10 @@ pub enum ClientError {
     Tls(String),
     #[error("MQTT error: {0}")]
     Mqtt(String),
+    /// The printer's address did not answer at the network level, which is
+    /// what a DHCP lease that moved looks like.
+    #[error("cannot reach the printer: {0}")]
+    Unreachable(String),
     #[error("timed out after {0:?} (no snapshot, ACK, or terminal state in time)")]
     Timeout(Duration),
     #[error("async runtime error: {0}")]
@@ -1002,10 +1007,24 @@ impl StatusSource for LanMqttClient {
 
 /// Poll the event loop, mapping errors to [`ClientError`].
 async fn poll(eventloop: &mut EventLoop) -> Result<Event, ClientError> {
-    eventloop
-        .poll()
-        .await
-        .map_err(|e| ClientError::Mqtt(e.to_string()))
+    eventloop.poll().await.map_err(classify)
+}
+
+fn classify(e: ConnectionError) -> ClientError {
+    use std::io::ErrorKind::*;
+    let unreachable = match &e {
+        ConnectionError::NetworkTimeout => true,
+        ConnectionError::Io(io) => matches!(
+            io.kind(),
+            ConnectionRefused | HostUnreachable | NetworkUnreachable | TimedOut | AddrNotAvailable
+        ),
+        _ => false,
+    };
+    if unreachable {
+        ClientError::Unreachable(e.to_string())
+    } else {
+        ClientError::Mqtt(e.to_string())
+    }
 }
 
 /// Build a rustls config that accepts the printer's self-signed certificate.
@@ -1016,6 +1035,36 @@ fn tls_config() -> Result<TlsConfiguration, ClientError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_level_failures_are_unreachable() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::TimedOut,
+        ] {
+            let e = super::classify(rumqttc::ConnectionError::Io(Error::from(kind)));
+            assert!(matches!(e, super::ClientError::Unreachable(_)), "{kind:?}");
+        }
+        assert!(matches!(
+            super::classify(rumqttc::ConnectionError::NetworkTimeout),
+            super::ClientError::Unreachable(_)
+        ));
+    }
+
+    #[test]
+    fn protocol_failures_stay_mqtt_errors() {
+        let e = super::classify(rumqttc::ConnectionError::Io(std::io::Error::from(
+            std::io::ErrorKind::InvalidData,
+        )));
+        assert!(matches!(e, super::ClientError::Mqtt(_)));
+        let e = super::classify(rumqttc::ConnectionError::ConnectionRefused(
+            rumqttc::ConnectReturnCode::NotAuthorized,
+        ));
+        assert!(matches!(e, super::ClientError::Mqtt(_)));
+    }
+
     use super::*;
 
     #[test]

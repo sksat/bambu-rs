@@ -134,6 +134,20 @@ enum Command {
     },
     /// Show the printer's firmware/module inventory and resolved capabilities.
     Info,
+    /// List printers announcing themselves on this LAN (SSDP on UDP 2021).
+    /// Announcements are unauthenticated: this shows where a printer claims to
+    /// be, and the access code still gates every connection. Listing exits 0
+    /// whatever is heard; only --update-profile has a printer it must hear.
+    Discover {
+        /// How long to listen. The A1 mini announces every few seconds.
+        #[arg(long)]
+        seconds: u64,
+        /// Write the address announced for the selected profile's serial into
+        /// that profile — for a printer whose DHCP lease moved. Exits 6, writing
+        /// nothing, if that printer is not heard within --seconds.
+        #[arg(long)]
+        update_profile: bool,
+    },
     /// Decode the active HMS (Health Management System) alerts.
     Hms,
     /// Start, pause, resume, stop, or dismiss the error of a print job.
@@ -922,7 +936,14 @@ impl From<ClientError> for CliError {
             ClientError::Timeout(_) => exit::VERIFY_TIMEOUT,
             _ => exit::TRANSPORT,
         };
-        CliError::new(code, e.to_string())
+        let mut message = e.to_string();
+        if matches!(e, ClientError::Unreachable(_)) {
+            message.push_str(
+                "\nhint: if the printer's address changed, `bambu discover --seconds 10` \
+                 lists the printers announcing on this LAN",
+            );
+        }
+        CliError::new(code, message)
     }
 }
 
@@ -977,6 +998,10 @@ fn dispatch(cli: &Cli) -> Result<(), CliError> {
         } => run_status(cli, *watch, *interval, *timeout),
         Command::Info => run_info(cli),
         Command::Hms => run_hms(cli),
+        Command::Discover {
+            seconds,
+            update_profile,
+        } => run_discover(cli, *seconds, *update_profile),
         Command::Job { action } => run_job(cli, action),
         Command::File { action } => run_file(cli, action),
         Command::Camera { action } => run_camera(cli, action),
@@ -1117,6 +1142,130 @@ fn dispatch(cli: &Cli) -> Result<(), CliError> {
 fn config_path() -> Result<std::path::PathBuf, CliError> {
     config::default_config_path()
         .ok_or_else(|| CliError::new(exit::GENERAL, "cannot determine config path (no HOME)"))
+}
+
+#[derive(Serialize)]
+struct DiscoveredView {
+    serial: String,
+    ip: String,
+    model_code: Option<String>,
+    name: Option<String>,
+    connect: Option<String>,
+    bind: Option<String>,
+    firmware: Option<String>,
+    signal_dbm: Option<i32>,
+    /// The saved profile with this serial, and the address it has on file.
+    profile: Option<String>,
+    profile_ip: Option<String>,
+}
+
+fn run_discover(cli: &Cli, seconds: u64, update_profile: bool) -> Result<(), CliError> {
+    let path = config_path()?;
+    let cfg = Config::load_or_default(&path)?;
+    let selected = if update_profile {
+        let name = selected_profile_name(cli, &cfg)?.ok_or_else(|| {
+            CliError::new(
+                exit::VALIDATION,
+                "--update-profile needs a profile (--printer <name>)",
+            )
+        })?;
+        let serial = cfg
+            .profile(&name)
+            .ok_or_else(|| CliError::from(ConfigError::UnknownProfile(name.clone())))?
+            .serial
+            .clone();
+        Some((name, serial))
+    } else {
+        None
+    };
+
+    let found = crate::discover::listen(
+        crate::discover::SSDP_PORT,
+        Duration::from_secs(seconds),
+        selected.as_ref().map(|(_, s)| s.as_str()),
+    )
+    .map_err(|e| {
+        let code = match e {
+            crate::discover::DiscoverError::Window(_) => exit::VALIDATION,
+            _ => exit::TRANSPORT,
+        };
+        CliError::new(code, e.to_string())
+    })?;
+
+    let views: Vec<DiscoveredView> = found
+        .iter()
+        .map(|a| {
+            let profile = cfg.printers.iter().find(|(_, p)| p.serial == a.serial);
+            DiscoveredView {
+                serial: a.serial.clone(),
+                ip: a.ip.clone(),
+                model_code: a.model_code.clone(),
+                name: a.name.clone(),
+                connect: a.connect.clone(),
+                bind: a.bind.clone(),
+                firmware: a.firmware.clone(),
+                signal_dbm: a.signal_dbm,
+                profile: profile.map(|(n, _)| n.clone()),
+                profile_ip: profile.map(|(_, p)| p.ip.clone()),
+            }
+        })
+        .collect();
+
+    if want_json(cli) {
+        print_json(&views);
+    } else if views.is_empty() {
+        println!("no printer announced itself in {seconds}s");
+    } else {
+        for v in &views {
+            let opt = |o: &Option<String>| o.clone().unwrap_or_else(|| "?".into());
+            let profile = match (&v.profile, &v.profile_ip) {
+                (Some(n), Some(ip)) if ip == &v.ip => format!("  profile {n}"),
+                (Some(n), Some(ip)) => format!("  profile {n} (has {ip})"),
+                _ => String::new(),
+            };
+            println!(
+                "{}  {}  {} {}  {}/{}  fw {}{profile}",
+                v.ip,
+                v.serial,
+                opt(&v.model_code),
+                opt(&v.name),
+                opt(&v.connect),
+                opt(&v.bind),
+                opt(&v.firmware),
+            );
+        }
+    }
+
+    let Some((name, serial)) = selected else {
+        return Ok(());
+    };
+    let Some(heard) = found.iter().find(|a| a.serial == serial) else {
+        return Err(CliError::new(
+            exit::VERIFY_TIMEOUT,
+            format!("profile {name}'s printer ({serial}) did not announce itself in {seconds}s"),
+        ));
+    };
+    // Listening can take a while; re-read the config so an edit made meanwhile
+    // (another profile, a new access code) is kept, and only this IP changes.
+    let mut cfg = Config::load_or_default(&path)?;
+    let profile = cfg
+        .printers
+        .get_mut(&name)
+        .ok_or_else(|| CliError::from(ConfigError::UnknownProfile(name.clone())))?;
+    if profile.serial != serial {
+        return Err(CliError::new(
+            exit::VALIDATION,
+            format!("profile {name}'s serial changed while listening; not updating its ip"),
+        ));
+    }
+    if profile.ip == heard.ip {
+        eprintln!("{name}: ip already {}", heard.ip);
+        return Ok(());
+    }
+    eprintln!("{name}: ip {} -> {}", profile.ip, heard.ip);
+    profile.ip = heard.ip.clone();
+    cfg.save(&path)?;
+    Ok(())
 }
 
 fn run_config(cli: &Cli, action: &ConfigAction) -> Result<(), CliError> {

@@ -1062,3 +1062,134 @@ fn an_unreadable_hms_db_stops_a_watched_command_before_it_reaches_the_printer() 
         assert!(err.contains("HMS table"), "{cmd:?}: {err}");
     }
 }
+
+/// Two profiles: the one discovery should move, with fields a rewrite could
+/// lose (access code, sequences), and an unrelated one that must not change.
+fn cfg_for_discovery(tag: &str) -> PathBuf {
+    let cfg = tmp_cfg(tag);
+    std::fs::create_dir_all(cfg.join("bambu-rs")).unwrap();
+    std::fs::write(
+        cfg.join("bambu-rs/config.toml"),
+        r#"default_printer = "a1"
+
+[printers.a1]
+ip = "192.0.2.99"
+serial = "030ABC000000000"
+model = "a1mini"
+mode = "lan"
+access_code = "11223344"
+
+[printers.a1.sequences]
+swap = "sequences/swap.gcode"
+
+[printers.other]
+ip = "192.0.2.50"
+serial = "OTHERSERIAL0000"
+model = "a1mini"
+mode = "lan"
+access_code = "55667788"
+"#,
+    )
+    .unwrap();
+    cfg
+}
+
+/// Send the captured announcement to the discovery port until `stop`, each
+/// from a fresh socket so SO_REUSEPORT spreads them over every listener.
+fn announce_until(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let fixture = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/ssdp-notify-n1.txt"
+    ))
+    .unwrap();
+    std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let _ = tx.send_to(&fixture, ("127.0.0.1", 2021));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    })
+}
+
+#[test]
+fn discover_update_profile_moves_only_the_matching_profiles_ip() {
+    let cfg = cfg_for_discovery("discover-update");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = announce_until(stop.clone());
+    let out = bambu(&cfg)
+        .args(["discover", "--seconds", "10", "--update-profile"])
+        .output()
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sender.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let saved = std::fs::read_to_string(cfg.join("bambu-rs/config.toml")).unwrap();
+    let doc: toml::Table = saved.parse().unwrap();
+    let a1 = &doc["printers"]["a1"];
+    assert_eq!(a1["ip"].as_str(), Some("192.0.2.10"), "{saved}");
+    assert_eq!(a1["access_code"].as_str(), Some("11223344"), "{saved}");
+    assert_eq!(
+        a1["sequences"]["swap"].as_str(),
+        Some("sequences/swap.gcode"),
+        "{saved}"
+    );
+    assert_eq!(
+        doc["printers"]["other"]["ip"].as_str(),
+        Some("192.0.2.50"),
+        "{saved}"
+    );
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
+fn discover_leaves_the_config_alone_unless_asked_and_heard() {
+    let cfg = cfg_for_discovery("discover-untouched");
+    let path = cfg.join("bambu-rs/config.toml");
+    let before = std::fs::read(&path).unwrap();
+
+    // Listing only, even while the profile's printer announces itself.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = announce_until(stop.clone());
+    let out = bambu(&cfg)
+        .args(["discover", "--seconds", "2"])
+        .output()
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sender.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "listing must not write"
+    );
+
+    // Asked to update, but the printer never answers: exit 6, nothing written.
+    bambu(&cfg)
+        .args([
+            "--printer",
+            "other",
+            "discover",
+            "--seconds",
+            "1",
+            "--update-profile",
+        ])
+        .assert()
+        .code(6);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "a timeout must not write"
+    );
+    let _ = std::fs::remove_dir_all(&cfg);
+}

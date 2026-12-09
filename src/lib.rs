@@ -23,6 +23,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod core;
+pub mod discover;
 pub mod ftp;
 pub mod hms_db;
 pub mod park;
