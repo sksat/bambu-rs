@@ -540,6 +540,60 @@ fn gcode_sequence_refuses_to_run_on_a_different_machine() {
 }
 
 #[test]
+fn a_named_profile_beats_stray_env_but_not_flags() {
+    // `--printer a1` names the machine; a BAMBU_IP left in the environment, or in
+    // a `.env` in the working directory (read silently), used to win over it and
+    // point the connection at another printer. Now the profile's own values win,
+    // with a note saying what was passed over.
+    let cfg = cfg_with_sequence("seq-named");
+    bambu(&cfg)
+        .env("BAMBU_IP", "10.0.0.1")
+        .args([
+            "--printer",
+            "a1",
+            "gcode",
+            "--sequence",
+            "swap",
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("--printer a1 given, so BAMBU_IP"));
+    // The same through a `.env` in the working directory.
+    std::fs::write(cfg.join(".env"), "BAMBU_IP=10.0.0.1\nBAMBU_SERIAL=SX\n").unwrap();
+    bambu(&cfg)
+        .args([
+            "--printer",
+            "a1",
+            "gcode",
+            "--sequence",
+            "swap",
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("BAMBU_IP, BAMBU_SERIAL"));
+    std::fs::remove_file(cfg.join(".env")).unwrap();
+    // A flag is said for this invocation, so it still wins — and a sequence then
+    // refuses to go to the other machine.
+    bambu(&cfg)
+        .args([
+            "--printer",
+            "a1",
+            "--ip",
+            "10.0.0.1",
+            "gcode",
+            "--sequence",
+            "swap",
+            "--dry-run",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("must not be sent to another"));
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+#[test]
 fn gcode_sequence_without_a_profile_says_where_sequences_live() {
     let cfg = tmp_cfg("seq-noprofile"); // no config at all
     bambu(&cfg)
