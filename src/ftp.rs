@@ -62,6 +62,9 @@ fn part_path(local: &Path) -> std::path::PathBuf {
     local.with_file_name(name)
 }
 
+/// How long a data connection may stall (connecting, or between reads and writes) before it is given up.
+const DATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A one-shot FTPS client (connect → act → quit per call).
 pub struct FtpsClient {
     target: ResolvedTarget,
@@ -79,9 +82,27 @@ impl FtpsClient {
             RustlsConnector::from(config),
             &self.target.ip,
         )
-        .map_err(|e| FtpError::Ftp(e.to_string()))?;
+        .map_err(|e| FtpError::Ftp(e.to_string()))?
+        // A data connection the printer will not serve (a refused STOR, say) otherwise blocks for good in its TLS
+        // handshake: the client only reads the control channel's refusal after that handshake
+        .passive_stream_builder(|addr| {
+            let s = std::net::TcpStream::connect_timeout(&addr, DATA_TIMEOUT)
+                .map_err(suppaftp::FtpError::ConnectionError)?;
+            s.set_read_timeout(Some(DATA_TIMEOUT))
+                .map_err(suppaftp::FtpError::ConnectionError)?;
+            s.set_write_timeout(Some(DATA_TIMEOUT))
+                .map_err(suppaftp::FtpError::ConnectionError)?;
+            Ok(s)
+        });
         ftp.login(FTP_USER, &self.target.access_code)
             .map_err(|e| FtpError::Ftp(e.to_string()))?;
+        // Protect the data channel too (RFC 4217). The A1 mini transfers in the clear without it, but a P3C
+        // (fw 01.00.04.01) never answers the data connection's TLS handshake unless PROT P was sent first:
+        // every listing and upload just hung (2027-01-02).
+        for c in ["PBSZ 0", "PROT P"] {
+            ftp.custom_command(c, &[suppaftp::Status::CommandOk])
+                .map_err(|e| FtpError::Ftp(format!("{c}: {e}")))?;
+        }
         Ok(ftp)
     }
 
