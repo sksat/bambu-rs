@@ -1422,7 +1422,7 @@ fn run_status(
     let cfg = Config::load_or_default(&config_path()?)?;
     let profile_name = selected_profile_name(cli, &cfg)?;
     let profile = profile_name.as_deref().and_then(|n| cfg.profile(n));
-    let overrides = flag_overrides(cli).over(Overrides::from_env());
+    let overrides = connection_overrides(cli, profile);
     let target = config::resolve(profile, &overrides)?;
     let model = target.model.to_string();
 
@@ -1578,7 +1578,7 @@ fn serve_display_identity(cli: &Cli) -> (Option<String>, String) {
         .as_deref()
         .zip(cfg.as_ref())
         .and_then(|(n, c)| c.profile(n));
-    let overrides = flag_overrides(cli).over(Overrides::from_env());
+    let overrides = connection_overrides(cli, profile);
     let model = overrides
         .model
         .or_else(|| profile.map(|p| p.model.clone()))
@@ -1744,7 +1744,7 @@ fn run_info(cli: &Cli) -> Result<(), CliError> {
     let cfg = Config::load_or_default(&config_path()?)?;
     let profile_name = selected_profile_name(cli, &cfg)?;
     let profile = profile_name.as_deref().and_then(|n| cfg.profile(n));
-    let overrides = flag_overrides(cli).over(Overrides::from_env());
+    let overrides = connection_overrides(cli, profile);
     let target = config::resolve(profile, &overrides)?;
     let model = target.model.clone();
 
@@ -2044,7 +2044,7 @@ fn watch_identity(cli: &Cli) -> Result<(String, Option<String>), CliError> {
     let cfg = Config::load_or_default(&config_path()?)?;
     let profile_name = selected_profile_name(cli, &cfg)?;
     let profile = profile_name.as_deref().and_then(|n| cfg.profile(n));
-    let overrides = flag_overrides(cli).over(Overrides::from_env());
+    let overrides = connection_overrides(cli, profile);
     let target = config::resolve(profile, &overrides)?;
     Ok((target.model.to_string(), profile_name))
 }
@@ -2309,9 +2309,7 @@ fn serve_targets(cli: &Cli, all: bool) -> Result<Vec<crate::server::ServeTarget>
         .to_path_buf();
     if !all {
         let hook = match selected.as_deref().and_then(|n| cfg.profile(n)) {
-            Some(p) => {
-                pre_print_hook_spec(&flag_overrides(cli).over(Overrides::from_env()), p, &dir)?
-            }
+            Some(p) => pre_print_hook_spec(&connection_overrides(cli, Some(p)), p, &dir)?,
             // An env-only target has no profile, so it has no hook either.
             None => None,
         };
@@ -2552,7 +2550,7 @@ fn resolve_named_sequence(cli: &Cli, name: &str) -> Result<String, CliError> {
         .printers
         .get(&profile_name)
         .ok_or_else(|| CliError::from(ConfigError::UnknownProfile(profile_name.clone())))?;
-    let overrides = flag_overrides(cli).over(Overrides::from_env());
+    let overrides = connection_overrides(cli, Some(profile));
     if let Some(mismatch) = target_mismatch(&overrides, profile) {
         return Err(CliError::new(
             exit::VALIDATION,
@@ -4597,7 +4595,7 @@ fn run_capture_cmd(
 fn resolve_target(cli: &Cli) -> Result<ResolvedTarget, CliError> {
     let cfg = Config::load_or_default(&config_path()?)?;
     let profile = selected_profile_name(cli, &cfg)?.and_then(|n| cfg.profile(&n).cloned());
-    let overrides = flag_overrides(cli).over(Overrides::from_env());
+    let overrides = connection_overrides(cli, profile.as_ref());
     Ok(config::resolve(profile.as_ref(), &overrides)?)
 }
 
@@ -4745,6 +4743,29 @@ fn want_json(cli: &Cli) -> bool {
     // `--json` — no TTY auto-detection (that magic surprised users piping into
     // e.g. `watch`). Agents/scripts pass `--json`; matches `gh`'s convention.
     cli.json
+}
+
+/// Flags over environment over `profile`, except that a profile named with
+/// `--printer` also beats the environment for the values it has (see
+/// [`Overrides::yield_to`]). Notes on stderr which environment values were
+/// passed over, since `.env` is read silently and the mismatch is otherwise
+/// invisible.
+fn connection_overrides(cli: &Cli, profile: Option<&config::Profile>) -> Overrides {
+    let env = Overrides::from_env();
+    let env = match (cli.printer.as_deref(), profile) {
+        (Some(name), Some(p)) => {
+            let (env, dropped) = env.yield_to(p);
+            if !dropped.is_empty() {
+                eprintln!(
+                    "note: --printer {name} given, so {} from the environment (or ./.env) is not used",
+                    dropped.join(", ")
+                );
+            }
+            env
+        }
+        _ => env,
+    };
+    flag_overrides(cli).over(env)
 }
 
 fn flag_overrides(cli: &Cli) -> Overrides {

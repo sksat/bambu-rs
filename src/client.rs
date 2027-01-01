@@ -127,6 +127,13 @@ pub struct LanMqttClient {
     timeout: Duration,
 }
 
+/// Largest report accepted from a printer: well over the biggest seen (a P3C's
+/// 35 KB `pushall`), still small enough that a broken peer cannot make us hold
+/// much.
+const MAX_INCOMING_PACKET: usize = 1024 * 1024;
+/// Our own requests are short JSON commands; rumqttc's default is ample.
+const MAX_OUTGOING_PACKET: usize = 10 * 1024;
+
 impl LanMqttClient {
     pub fn new(target: ResolvedTarget) -> Self {
         Self {
@@ -149,6 +156,10 @@ impl LanMqttClient {
         let mut opts = MqttOptions::new(unique_client_id(), &self.target.ip, self.target.mqtt_port);
         opts.set_credentials(MQTT_USER, &self.target.access_code);
         opts.set_keep_alive(Duration::from_secs(30));
+        // rumqttc refuses packets over 10 KiB by default. An A1 mini's full
+        // report fits; a P3C's `pushall` answer is 35 KB (2027-01-01), and a
+        // refused packet tears the connection down before any state arrives.
+        opts.set_max_packet_size(MAX_INCOMING_PACKET, MAX_OUTGOING_PACKET);
         opts.set_transport(Transport::Tls(tls_config()?));
 
         let (client, eventloop) = AsyncClient::new(opts, 16);
