@@ -284,6 +284,36 @@ impl Overrides {
         }
     }
 
+    /// Drop the machine-identity values (ip, serial, access code, model) that
+    /// `profile` already has, keeping the ones it lacks and the ports.
+    ///
+    /// For environment values when a profile was named with `--printer`: naming
+    /// one is the most specific thing the caller said, and a `BAMBU_IP` left in
+    /// a shell or a `.env` in the working directory (read silently) otherwise
+    /// beat it — `--printer p3c` dialled the address another printer's `.env`
+    /// held, and with that printer's access code. Returns the names of the
+    /// values it dropped that disagreed with the profile.
+    pub fn yield_to(self, profile: &Profile) -> (Overrides, Vec<&'static str>) {
+        let mut dropped = Vec::new();
+        let mut keep = |v: Option<String>, mine: &str, name: &'static str| match v {
+            Some(v) if !mine.is_empty() => {
+                if v != mine {
+                    dropped.push(name);
+                }
+                None
+            }
+            v => v,
+        };
+        let o = Overrides {
+            ip: keep(self.ip, &profile.ip, "BAMBU_IP"),
+            serial: keep(self.serial, &profile.serial, "BAMBU_SERIAL"),
+            access_code: keep(self.access_code, &profile.access_code, "BAMBU_ACCESS_CODE"),
+            model: keep(self.model, &profile.model, "BAMBU_MODEL"),
+            ..self
+        };
+        (o, dropped)
+    }
+
     /// Overlay `self` over `lower`, `self` winning. Used to apply flags over env.
     pub fn over(self, lower: Overrides) -> Overrides {
         Overrides {
@@ -440,6 +470,86 @@ pub fn resolve(
 
 #[cfg(test)]
 mod tests {
+
+    mod yield_to {
+        use super::super::*;
+
+        fn profile() -> Profile {
+            toml::from_str(
+                r#"ip = "192.0.2.17"
+serial = "S17"
+access_code = "11111111"
+model = "p3c""#,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn a_named_profile_keeps_its_own_machine_over_stray_env() {
+            let env = Overrides {
+                ip: Some("192.0.2.3".into()),
+                serial: Some("S3".into()),
+                access_code: Some("33333333".into()),
+                model: Some("a1mini".into()),
+                ..Default::default()
+            };
+            let (o, dropped) = env.yield_to(&profile());
+            let t = resolve(Some(&profile()), &o).unwrap();
+            assert_eq!((t.ip.as_str(), t.serial.as_str()), ("192.0.2.17", "S17"));
+            assert_eq!(t.access_code, "11111111");
+            assert_eq!(
+                dropped,
+                [
+                    "BAMBU_IP",
+                    "BAMBU_SERIAL",
+                    "BAMBU_ACCESS_CODE",
+                    "BAMBU_MODEL"
+                ]
+            );
+        }
+
+        #[test]
+        fn env_still_fills_what_the_profile_leaves_out_and_the_ports() {
+            let mut p = profile();
+            p.access_code = String::new();
+            let env = Overrides {
+                access_code: Some("22222222".into()),
+                mqtt_port: Some(18883),
+                ..Default::default()
+            };
+            let (o, dropped) = env.yield_to(&p);
+            let t = resolve(Some(&p), &o).unwrap();
+            assert_eq!(t.access_code, "22222222");
+            assert_eq!(t.mqtt_port, 18883);
+            assert!(dropped.is_empty());
+        }
+
+        #[test]
+        fn agreeing_env_is_not_reported() {
+            let env = Overrides {
+                ip: Some("192.0.2.17".into()),
+                ..Default::default()
+            };
+            assert!(env.yield_to(&profile()).1.is_empty());
+        }
+
+        #[test]
+        fn flags_still_win_over_the_profile() {
+            let (env, _) = Overrides {
+                ip: Some("192.0.2.3".into()),
+                ..Default::default()
+            }
+            .yield_to(&profile());
+            let flags = Overrides {
+                ip: Some("192.0.2.99".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve(Some(&profile()), &flags.over(env)).unwrap().ip,
+                "192.0.2.99"
+            );
+        }
+    }
     use super::*;
 
     #[test]
